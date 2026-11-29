@@ -1,0 +1,239 @@
+# Gitea Actions Workflow: Tests
+#
+# Ersetzt den bisherigen Woodpecker tests.yml Step.
+# Läuft bei Push und Pull Request.
+#
+# Schritte:
+#   1. Vault-Secrets abrufen (REGISTRY_API_USER, REGISTRY_API_TOKEN, MATRIX_*, …)
+#   2. Docker-Login an privater Registry (mit Vault-Credentials)
+#   3. Repository auschecken
+#   4. Tests im homelab-base-image ausführen
+#   5. Matrix-Notification (nur bei push, success/failure)
+#
+# Gitea-Secrets:
+#   - VAULT_ENDPOINT
+#   - VAULT_SECRET_PATH
+#   - VAULT_TOKEN
+#   - GITEA_TOKEN (automatisch)
+
+name: "Tests"
+
+"on":
+  - push
+  - pull_request
+
+# Superseded Test-Laeufe desselben Refs abbrechen, statt sie auf dem (auch vom
+# Main-/Feature-Flow genutzten) Runner anzustauen. Bei Push auf einen Branch mit
+# offenem PR laufen sonst push- und pull_request-Event parallel.
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      # ── 1. Vault-Secrets abrufen (reines stdlib, keine extra deps) ─
+      - name: Fetch secrets from Vault
+        env:
+          VAULT_ENDPOINT: ${{ secrets.VAULT_ENDPOINT }}
+          VAULT_SECRET_PATH: ${{ secrets.VAULT_SECRET_PATH }}
+          VAULT_TOKEN: ${{ secrets.VAULT_TOKEN }}
+        run: |
+          python3 - << 'PYEOF'
+          import os, json, sys
+          from urllib.request import Request, urlopen
+          from urllib.error import URLError, HTTPError
+
+          endpoint = os.environ.get("VAULT_ENDPOINT", "")
+          secret_path = os.environ.get("VAULT_SECRET_PATH", "")
+          token = os.environ.get("VAULT_TOKEN", "")
+
+          if not endpoint or not secret_path or not token:
+              print("❌ Vault credentials not set (VAULT_ENDPOINT, VAULT_SECRET_PATH, VAULT_TOKEN)")
+              sys.exit(1)
+
+          url = f"{endpoint.rstrip('/')}/v1/{secret_path}"
+          req = Request(url, headers={"X-Vault-Token": token})
+
+          try:
+              with urlopen(req, timeout=15) as resp:
+                  raw = json.loads(resp.read().decode())
+                  data = raw.get("data", {}).get("data", {})
+                  if not data:
+                      print("⚠️  Vault response contained no secrets")
+                      sys.exit(1)
+                  
+                  # SSH-Keys und mehrzeilige Secrets müssen escaped werden
+                  with open("secrets.env", "w") as f:
+                      for k, v in data.items():
+                          # Mehrzeilige Werte (SSH keys) als einzelne Zeile mit $'...'
+                          if '\n' in v:
+                              # JSON-escaped newlines zu echten Newlines und dann als $'' schreiben
+                              escaped = v.replace('\\n', '\n')
+                              # Escape single quotes for bash $'...' quoting
+                              safe_value = escaped.replace("'", "'\\''")
+                              f.write(f"{k}=$'{safe_value}'\n")
+                          else:
+                              f.write(f'{k}={v}\n')
+                  print(f"✅ {len(data)} secrets loaded from Vault")
+          except HTTPError as e:
+              body = e.read().decode() if e.fp else ""
+              print(f"❌ Vault HTTP {e.code}: {body}")
+              sys.exit(1)
+          except URLError as e:
+              print(f"❌ Vault connection error: {e.reason}")
+              sys.exit(1)
+          except Exception as e:
+              print(f"❌ Vault unexpected error: {e}")
+              sys.exit(1)
+          PYEOF
+
+      # ── 2. Docker-Registry-Login mit Vault-Credentials ────────────
+      - name: Docker login to private registry
+        run: |
+          set -e
+          if [ -f secrets.env ]; then
+            set -a; . ./secrets.env; set +a
+          fi
+          if [ -z "${REGISTRY_API_USER}" ] || [ -z "${REGISTRY_API_TOKEN}" ]; then
+            echo "❌ REGISTRY_API_USER or REGISTRY_API_TOKEN not set — check Vault secret"
+            exit 1
+          fi
+          echo "${REGISTRY_API_TOKEN}" | docker login ghcr.io \
+            --username "${REGISTRY_API_USER}" \
+            --password-stdin
+          echo "✅ Docker login successful"
+
+      # ── 3. Repository auschecken ──────────────────────────────────
+      - name: Checkout repository
+        env:
+          TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          set -e
+          repo_host="${GITHUB_SERVER_URL#https://}"
+          repo_path="${GITHUB_REPOSITORY}"
+
+          # PR-Event: GITHUB_REF_NAME ist die PR-Nummer, nicht der Branch
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            ref="${{ github.head_ref }}"
+          else
+            ref="${GITHUB_REF_NAME}"
+          fi
+
+          # Remote-URL (mit Token falls vorhanden)
+          if [ -n "${TOKEN}" ]; then
+            remote_url="https://git:${TOKEN}@${repo_host}/${repo_path}.git"
+          else
+            remote_url="https://${repo_host}/${repo_path}.git"
+          fi
+
+          if [ -d .git ]; then
+            echo "📦 Repository already initialized, updating remote …"
+            git remote set-url origin "${remote_url}" 2>/dev/null || git remote add origin "${remote_url}"
+          else
+            echo "📦 Initializing repository …"
+            git init
+            git remote add origin "${remote_url}"
+          fi
+
+          echo "📦 Fetching ${ref} …"
+          git fetch --depth 1 origin "${ref}"
+          git checkout "${ref}"
+          git log --oneline -1
+
+      # ── 4. Tests im homelab-base-image ausführen ──────────────────
+      - name: Run tests
+        run: |
+          set -e
+          if [ -f secrets.env ]; then
+            set -a; . ./secrets.env; set +a
+          fi
+
+          # Ausschließlich der Registry-Host; nicht der Git-Host.
+          IMAGE="ghcr.io/macmattes-homelab/homelab-base-image:latest"
+          echo "📦 Pulling ${IMAGE} …"
+          docker pull "${IMAGE}"
+
+          # docker cp statt Volume-Mount (Docker-Daemon läuft auf Host,
+          # Pfade im Runner-Container existieren dort nicht). Deterministischer
+          # Name + trap: kein kryptischer Name und Cleanup auch bei Abbruch/Fehler.
+          CID_NAME="homelab-test-$(echo "${GITHUB_REPOSITORY}" | tr '/' '-')-${GITHUB_RUN_ID:-$$}"
+          docker rm -f "${CID_NAME}" >/dev/null 2>&1 || true
+          cleanup() { docker rm -f "${CID_NAME}" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          CID=$(docker create --name "${CID_NAME}" -w /workspace \
+            -e HOMELAB_GIT_BRANCH="${GITHUB_REF_NAME}" \
+            -e GITHUB_REPOSITORY \
+            "${IMAGE}" bash -c '
+              set -e
+              echo "🔧 Installing test dependencies …"
+              pip install pytest pytest-cov --quiet
+              if [ -s requirements.txt ]; then
+                pip install -r requirements.txt --quiet
+              fi
+              echo "🧪 Running tests …"
+              pytest \
+                --ignore=tests/test_pipelines_run.py \
+                --ignore=tests/pipelines \
+                --tb=short \
+                -ra \
+                || { rc=$?; if [ $rc -eq 5 ]; then echo "⚠️  No tests collected (empty test suite?)"; exit 0; else exit $rc; fi; }
+            ')
+          docker cp . "${CID}:/workspace/"
+          docker start -a "${CID}"
+          RC=$?
+          exit $RC
+
+      # ── 5. Matrix-Notification (nur bei push, success/failure) ────
+      - name: Matrix notification
+        if: github.event_name == 'push' && (success() || failure())
+        run: |
+          set -e
+          if [ -f secrets.env ]; then
+            set -a; . ./secrets.env; set +a
+          fi
+
+          # Prüfen ob Matrix-Credentials aus Vault geladen wurden
+          if [ -z "${MATRIX_HOMESERVER}" ] || [ -z "${MATRIX_ROOMID}" ] || [ -z "${MATRIX_USERID}" ] || [ -z "${MATRIX_PASSWORD}" ]; then
+            echo "❌ Matrix credentials not set (MATRIX_HOMESERVER, MATRIX_ROOMID, MATRIX_USERID, MATRIX_PASSWORD) — check Vault secret"
+            exit 1
+          fi
+
+          # Status-Icon
+          if [ "${{ job.status }}" = "success" ]; then
+            ICON="✅"
+          else
+            ICON="❌"
+          fi
+
+          REPO="${{ github.repository }}"
+          BRANCH="${{ github.ref_name }}"
+          SHA="${{ github.sha }}"
+          SHORT_SHA="${SHA:0:7}"
+          EVENT="${{ github.event_name }}"
+
+          # Commit-Titel ermitteln
+          COMMIT_TITLE="$(git log -1 --pretty=format:%s 2>/dev/null || echo '<kein Committitel>')"
+          COMMIT_TITLE="${COMMIT_TITLE:0:80}"
+
+          TEMPLATE="${ICON} ${REPO}/${BRANCH} (${SHORT_SHA}) ${EVENT^^} – ${COMMIT_TITLE}"
+          echo "Notification: ${TEMPLATE}"
+
+          # Matrix-Notify via Docker
+          # Das Image hat ENTRYPOINT ["matrixchat-notify"], daher --entrypoint python3
+          MATRIX_IMAGE="spotlightkid/drone-matrixchat-notify:latest"
+          echo "📦 Pulling ${MATRIX_IMAGE} …"
+          docker pull "${MATRIX_IMAGE}"
+
+          timeout 180 docker run --rm \
+            --entrypoint python3 \
+            -e PLUGIN_HOMESERVER="${MATRIX_HOMESERVER}" \
+            -e PLUGIN_ROOMID="${MATRIX_ROOMID}" \
+            -e PLUGIN_USERID="${MATRIX_USERID}" \
+            -e PLUGIN_PASSWORD="${MATRIX_PASSWORD}" \
+            -e PLUGIN_TEMPLATE="${TEMPLATE}" \
+            "${MATRIX_IMAGE}" \
+            /bin/matrixchat-notify.py
+          echo "✅ Matrix notification sent"

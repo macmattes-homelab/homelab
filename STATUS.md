@@ -1,0 +1,1 @@
+- Gitea-Hooks regeneriert; Push über Gitea-SSH verifiziert am 2026-10-25T17:50:47Z.

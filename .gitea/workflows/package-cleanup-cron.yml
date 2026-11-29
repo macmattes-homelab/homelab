@@ -1,0 +1,50 @@
+# Gitea Actions Workflow: PyPI-Paket-Cleanup (homelab)
+#
+# Hält die Gitea-PyPI-Pakete des Kerns klein: je Paket bleiben die neuesten
+# 10 Release-Versionen; ältere + Dev-Versionen werden entfernt.
+#
+# Gitea-Secrets:
+#   - GITEA_TOKEN (automatisch)
+
+name: "Package Cleanup"
+
+"on":
+  schedule:
+    - cron: "30 6 * * 0"  # Sonntag 06:30 UTC
+  workflow_dispatch:       # Manuell auslösbar
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        env:
+          TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          set -e
+          repo_host="${GITHUB_SERVER_URL#https://}"
+          repo_path="${GITHUB_REPOSITORY}"
+          ref="${GITHUB_REF_NAME}"
+          if [ -n "${TOKEN}" ]; then
+            remote_url="https://git:${TOKEN}@${repo_host}/${repo_path}.git"
+          else
+            remote_url="https://${repo_host}/${repo_path}.git"
+          fi
+          if [ -d .git ]; then
+            git remote set-url origin "${remote_url}" 2>/dev/null || git remote add origin "${remote_url}"
+          else
+            git init && git remote add origin "${remote_url}"
+          fi
+          git fetch --depth 1 origin "${ref}"
+          git checkout "${ref}"
+          git log --oneline -1
+
+      - name: Cleanup PyPI packages
+        env:
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          set -e
+          echo "🧹 Cleaning up PyPI packages (keep 10) …"
+          python3 scripts/cleanup_packages.py --apply --keep 10
+          echo "✅ Done"

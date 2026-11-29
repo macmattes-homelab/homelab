@@ -1,0 +1,60 @@
+# Gitea Actions Workflow: Cleanup Stale Branches (Cron)
+#
+# Ersetzt den bisherigen Woodpecker cleanup-cron.yaml Step.
+# Läuft periodisch und löscht stale Branches.
+#
+# Gitea-Secrets:
+#   - GITEA_TOKEN (automatisch)
+
+name: "Cleanup Stale Branches"
+
+"on":
+  schedule:
+    - cron: "0 3 * * 0"  # Jeden Sonntag um 03:00 UTC
+  workflow_dispatch:       # Manuell auslösbar
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+
+    steps:
+      # ── 1. Repository auschecken ──────────────────────────────────
+      - name: Checkout repository
+        env:
+          TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          set -e
+          repo_host="${GITHUB_SERVER_URL#https://}"
+          repo_path="${GITHUB_REPOSITORY}"
+          ref="${GITHUB_REF_NAME}"
+
+          # Remote-URL (mit Token)
+          if [ -n "${TOKEN}" ]; then
+            remote_url="https://git:${TOKEN}@${repo_host}/${repo_path}.git"
+          else
+            remote_url="https://${repo_host}/${repo_path}.git"
+          fi
+
+          if [ -d .git ]; then
+            echo "📦 Repository already initialized, updating remote …"
+            git remote set-url origin "${remote_url}" 2>/dev/null || git remote add origin "${remote_url}"
+          else
+            echo "📦 Initializing repository …"
+            git init
+            git remote add origin "${remote_url}"
+          fi
+
+          echo "📦 Fetching ${ref} …"
+          git fetch --depth 1 origin "${ref}"
+          git checkout "${ref}"
+          git log --oneline -1
+
+      # ── 2. Cleanup ausführen ─────────────────────────────────────
+      - name: Cleanup stale branches
+        env:
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          set -e
+          echo "🧹 Running stale branch cleanup …"
+          bash scripts/cleanup-stale-branches.sh --apply
+          echo "✅ Cleanup completed"

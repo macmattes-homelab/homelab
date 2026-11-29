@@ -1,0 +1,13 @@
+#!/usr/bin/env sh
+# Pre-push hook: CI-Serialisierung (HOM-2648)
+set -eu
+
+repo_dir="$(cd "$(dirname "$0")/.." && pwd)"
+script="${repo_dir}/scripts/check_woodpecker_serialization.py"
+
+if [ -f "$script" ]; then
+    exec python3 "$script"
+fi
+
+echo "⚠️  check_woodpecker_serialization.py not found — push allowed" >&2
+exit 0

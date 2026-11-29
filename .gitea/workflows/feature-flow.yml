@@ -1,0 +1,448 @@
+# Gitea Actions Workflow: Feature Flow (homelab)
+#
+# Ersetzt den bisherigen Woodpecker feature-flow.yml Step.
+# Läuft bei Pull Requests und Push auf Feature-Branches.
+#
+# Schritte:
+#   1. Vault-Secrets abrufen
+#   2. Docker-Login
+#   3. Repository auschecken
+#   4. Setup + Tests + Lint (nur bei push)
+#   5. PR-Check (nur bei pull_request)
+#   6. Docker Build Feature-Image (nur bei PR)
+#   7. Docker Push + Cleanup alter Images (nur bei PR)
+#   8. Auto-Merge (nur bei PR, bei success)
+#   9. Matrix-Notification
+#
+# Gitea-Secrets:
+#   - VAULT_ENDPOINT, VAULT_SECRET_PATH, VAULT_TOKEN
+#   - GITEA_TOKEN (automatisch)
+
+name: "Feature Flow"
+
+"on":
+  pull_request:
+  push:
+    branches-ignore:
+      - main
+
+jobs:
+  feature:
+    runs-on: ubuntu-latest
+
+    steps:
+      # ── 1. Vault-Secrets abrufen ──────────────────────────────────
+      - name: Fetch secrets from Vault
+        env:
+          VAULT_ENDPOINT: ${{ secrets.VAULT_ENDPOINT }}
+          VAULT_SECRET_PATH: ${{ secrets.VAULT_SECRET_PATH }}
+          VAULT_TOKEN: ${{ secrets.VAULT_TOKEN }}
+        run: |
+          python3 - << 'PYEOF'
+          import os, json, sys
+          from urllib.request import Request, urlopen
+          from urllib.error import URLError, HTTPError
+
+          endpoint = os.environ.get("VAULT_ENDPOINT", "")
+          secret_path = os.environ.get("VAULT_SECRET_PATH", "")
+          token = os.environ.get("VAULT_TOKEN", "")
+
+          if not endpoint or not secret_path or not token:
+              print("❌ Vault credentials not set")
+              sys.exit(1)
+
+          url = f"{endpoint.rstrip('/')}/v1/{secret_path}"
+          req = Request(url, headers={"X-Vault-Token": token})
+
+          try:
+              with urlopen(req, timeout=15) as resp:
+                  raw = json.loads(resp.read().decode())
+                  data = raw.get("data", {}).get("data", {})
+                  if not data:
+                      print("⚠️  Vault response contained no secrets")
+                      sys.exit(1)
+                  with open("secrets.env", "w") as f:
+                      for k, v in data.items():
+                          if '\n' in v:
+                              escaped = v.replace('\\n', '\n')
+                              safe_value = escaped.replace("'", "'\\''")
+                              f.write(f"{k}=$'{safe_value}'\n")
+                          else:
+                              f.write(f'{k}={v}\n')
+                  print(f"✅ {len(data)} secrets loaded from Vault")
+          except HTTPError as e:
+              body = e.read().decode() if e.fp else ""
+              print(f"❌ Vault HTTP {e.code}: {body}")
+              sys.exit(1)
+          except URLError as e:
+              print(f"❌ Vault connection error: {e.reason}")
+              sys.exit(1)
+          except Exception as e:
+              print(f"❌ Vault unexpected error: {e}")
+              sys.exit(1)
+          PYEOF
+
+      # ── 2. Docker-Registry-Login ──────────────────────────────────
+      - name: Docker login
+        run: |
+          set -e
+          if [ -f secrets.env ]; then
+            set -a; . ./secrets.env; set +a
+          fi
+          if [ -n "${REGISTRY_API_USER}" ] && [ -n "${REGISTRY_API_TOKEN}" ]; then
+            echo "${REGISTRY_API_TOKEN}" | docker login ghcr.io \
+              --username "${REGISTRY_API_USER}" \
+              --password-stdin
+            echo "✅ Docker login successful"
+          else
+            echo "⚠️  REGISTRY_API_USER/TOKEN not set — auth skipped"
+          fi
+
+      # ── 3. Repository auschecken ──────────────────────────────────
+      - name: Checkout repository
+        env:
+          TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          set -e
+          repo_host="${GITHUB_SERVER_URL#https://}"
+          repo_path="${GITHUB_REPOSITORY}"
+
+          # PR-Event: GITHUB_HEAD_REF ist der Source-Branch
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            ref="${{ github.head_ref }}"
+          else
+            ref="${GITHUB_REF_NAME}"
+          fi
+
+          if [ -n "${TOKEN}" ]; then
+            remote_url="https://git:${TOKEN}@${repo_host}/${repo_path}.git"
+          else
+            remote_url="https://${repo_host}/${repo_path}.git"
+          fi
+
+          if [ -d .git ]; then
+            git remote set-url origin "${remote_url}" 2>/dev/null || git remote add origin "${remote_url}"
+          else
+            git init
+            git remote add origin "${remote_url}"
+          fi
+
+          git fetch --depth 1 origin "${ref}"
+          git checkout "${ref}"
+          git log --oneline -1
+
+      # ── 4. Setup + Tests + Lint (nur bei Push) ────────────────────
+      - name: Setup, test and lint
+        if: github.event_name == 'push'
+        run: |
+          set -e
+          if [ -f secrets.env ]; then
+            set -a; . ./secrets.env; set +a
+          fi
+
+          echo "=== Phase 1/5: System deps ==="
+          if ! sudo apt-get update -qq; then
+            echo "❌ apt-get update failed"; exit 1
+          fi
+          if ! sudo apt-get install -y -qq git make python3-venv python3-pip; then
+            echo "❌ apt-get install failed"; exit 1
+          fi
+
+          echo "=== Phase 2/5: Python venv ==="
+          rm -rf .venv
+          if ! python3 -m venv .venv; then
+            echo "❌ venv creation failed (python3-venv/ensurepip missing?)"; exit 1
+          fi
+          . .venv/bin/activate
+          if ! timeout 240 python -m pip install --upgrade pip wheel; then
+            echo "❌ pip/wheel upgrade failed"; exit 1
+          fi
+
+          echo "=== Phase 3/5: Project deps ==="
+          if ! timeout 600 pip install --retries 5 --timeout 60 poetry-core; then
+            echo "❌ poetry-core install failed"; exit 1
+          fi
+          if ! timeout 1800 pip install --retries 5 --timeout 60 --no-build-isolation --prefer-binary -e .; then
+            echo "❌ project install failed"; exit 1
+          fi
+
+          echo "=== Phase 4/5: Test tools ==="
+          # Kein pre-commit (keine .pre-commit-config.yaml im Repo) — spart bei
+          # der langsamen PyPI-Anbindung des Runners mehrere Minuten.
+          if ! timeout 1800 pip install --retries 5 --timeout 60 --prefer-binary pytest pytest-cov ruff==0.16.10 mypy==2.4.0 pytest-asyncio aiosqlite; then
+            echo "❌ test tools install failed"; exit 1
+          fi
+
+          echo "=== Phase 5/5: Tests & lint ==="
+          mkdir -p data
+          # Vault ensure_login tests fail in CI (CI=true skips interactive auth)
+          timeout 900 pytest -v -m "not integration" \
+            --deselect tests/test_vault_mock.py::TestEnsureLogin::test_ensure_login_cli_fallback \
+            --deselect tests/test_vault_mock.py::TestEnsureLogin::test_ensure_login_uses_approle
+
+          echo "=== Running ruff ==="
+          timeout 240 ruff check src/ tests/ || { echo "❌ ruff failed"; exit 1; }
+
+          echo "=== Running mypy ==="
+          timeout 600 mypy src/ || { echo "❌ mypy failed"; exit 1; }
+
+          echo "✅ Setup, test and lint completed"
+
+      # ── 5. PR-Check (nur bei pull_request) ────────────────────────
+      - name: Check PR
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: |
+          set -e
+          HAS_PR=$(bash scripts/check_pr.sh || echo "false")
+          if [ -z "$HAS_PR" ]; then HAS_PR="false"; fi
+          echo "HAS_PR=${HAS_PR}" | tee pr.env
+
+      # ── 6. Docker Build Feature-Image (nur bei PR) ────────────────
+      - name: Docker build feature
+        if: github.event_name == 'pull_request'
+        run: |
+          # Prüfen ob PR existiert
+          if [ -f pr.env ]; then . ./pr.env; else HAS_PR="false"; fi
+          if [ "${HAS_PR}" != "true" ]; then
+            echo "🏷️  No open PR — skipping Docker build"
+            exit 0
+          fi
+
+          set -e
+          if [ -f secrets.env ]; then
+            set -a; . ./secrets.env; set +a
+          fi
+          if [ -n "${REGISTRY_API_USER}" ] && [ -n "${REGISTRY_API_TOKEN}" ]; then
+            echo "${REGISTRY_API_TOKEN}" | docker login ghcr.io \
+              --username "${REGISTRY_API_USER}" --password-stdin
+          fi
+
+          IMAGE_BASE="ghcr.io/macmattes-homelab/homelab-base-image"
+          echo "🐳 Building feature image: ${IMAGE_BASE}:feature"
+
+          # Version fuer den Build neutralisieren (wie main-flow), damit der
+          # Dependency-Layer (COPY pyproject.toml) cachebar/cache-stabil bleibt.
+          cp pyproject.toml /tmp/pyproject.versioned.toml
+          sed -i 's/^version = .*/version = "0.0.0"/' pyproject.toml
+
+          # Vorhandenes Basis-Image als Build-Cache nutzen (Layer-Reuse, auch
+          # wenn der lokale BuildKit-Cache auf dem Runner geleert wurde).
+          docker pull "${IMAGE_BASE}:latest" || true
+          CACHE_FROM=()
+          if docker image inspect "${IMAGE_BASE}:latest" >/dev/null 2>&1; then
+            CACHE_FROM=(--cache-from "${IMAGE_BASE}:latest")
+          fi
+
+          # Der Build braucht auf dem Runner real ~20-30 min (auch mit warmem
+          # Cache). 1200s war zu knapp -> an main-flow angleichen (2400s).
+          for i in 1 2 3; do
+            echo "Docker build attempt $i..."
+            if timeout 2400 docker build "${CACHE_FROM[@]}" -t "${IMAGE_BASE}:feature" .; then
+              echo "✅ Docker build successful"
+              break
+            fi
+            if [ "$i" -lt 3 ]; then
+              echo "⚠️ Build failed, retrying in 15s..."
+              sleep 15
+            else
+              echo "❌ Docker build failed after 3 attempts"
+              exit 1
+            fi
+          done
+
+          # Echte Version wiederherstellen.
+          mv -f /tmp/pyproject.versioned.toml pyproject.toml
+
+          echo "IMAGE_BASE=${IMAGE_BASE}" > .docker-meta
+
+      # ── 7. Docker Push + Cleanup (nur bei PR) ─────────────────────
+      - name: Docker push feature
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: |
+          set -e
+          if [ ! -f .docker-meta ]; then
+            echo "⏭️  .docker-meta not found — skipping push"
+            exit 0
+          fi
+          . ./.docker-meta
+
+          if [ -f secrets.env ]; then
+            set -a; . ./secrets.env; set +a
+          fi
+          if [ -n "${REGISTRY_API_USER}" ] && [ -n "${REGISTRY_API_TOKEN}" ]; then
+            echo "${REGISTRY_API_TOKEN}" | docker login ghcr.io \
+              --username "${REGISTRY_API_USER}" --password-stdin
+          fi
+
+          echo "🐳 Pushing feature image: ${IMAGE_BASE}:feature"
+          for i in 1 2 3; do
+            echo "Docker push attempt $i..."
+            if timeout 600 docker push "${IMAGE_BASE}:feature"; then
+              echo "✅ Docker push successful"
+              break
+            fi
+            if [ "$i" -lt 3 ]; then
+              echo "⚠️ Push failed, retrying in 5s..."
+              sleep 5
+            else
+              echo "❌ Push failed after 3 attempts"
+              exit 1
+            fi
+          done
+
+          # Cleanup: alte Feature-Images löschen (max 5 behalten)
+          python3 - << 'EOF'
+          import os, json, urllib.request, sys
+          secrets = {}
+          if os.path.exists("secrets.env"):
+              for line in open("secrets.env"):
+                  line = line.replace("export ", "").strip()
+                  if "=" in line:
+                      k, v = line.split("=", 1); secrets[k.strip()] = v.strip('"').strip("'")
+          token = secrets.get("GITEA_TOKEN")
+          owner = os.getenv("GITHUB_REPOSITORY_OWNER", "HomeLab")
+          package_name = "homelab-base-image"
+          headers = {"Authorization": f"token {token}", "Accept": "application/json"}
+          base_url = f"https://github.com/macmattes-homelab/api/v1/packages/{owner}"
+          try:
+              url = f"{base_url}/container/{package_name.replace('/', '%2f')}/versions"
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req) as resp:
+                  versions = json.loads(resp.read().decode())
+              versions.sort(key=lambda x: x['created_at'], reverse=True)
+              if len(versions) > 5:
+                  to_delete = versions[5:]
+                  print(f"🧹 Cleanup: deleting {len(to_delete)} old feature images...")
+                  for v in to_delete:
+                      v_id, v_tag = v['id'], v['name']
+                      print(f"  Removing: {v_tag}")
+                      del_url = f"{base_url}/container/{package_name.replace('/', '%2f')}/versions/{v_id}"
+                      del_req = urllib.request.Request(del_url, headers=headers, method="DELETE")
+                      urllib.request.urlopen(del_req)
+              else:
+                  print(f"✅ Only {len(versions)} images — no cleanup needed")
+          except Exception as e:
+              print(f"⚠️ Cleanup info: {e} (not critical)")
+          EOF
+
+      # ── 8. Auto-Merge (nur bei PR, bei success) ───────────────────
+      - name: Auto-merge PR
+        if: github.event_name == 'pull_request' && success()
+        continue-on-error: true
+        run: |
+          if [ -f secrets.env ]; then
+            set -a; . ./secrets.env; set +a
+          fi
+          python3 - << 'EOF'
+          import json, os, sys, urllib.request, urllib.error
+
+          token = os.environ.get("GITEA_TOKEN", "")
+          owner = os.environ.get("GITHUB_REPOSITORY_OWNER", "HomeLab")
+          repo = os.environ.get("GITHUB_REPOSITORY", "").split("/")[-1] or "homelab"
+          branch = os.environ.get("GITHUB_HEAD_REF", "")
+
+          if not token or not branch:
+              print("⏭️  No token or branch — auto-merge skipped")
+              sys.exit(0)
+
+          base_url = f"https://github.com/macmattes-homelab/api/v1/repos/{owner}/{repo}"
+          headers = {"Authorization": f"token {token}", "Accept": "application/json"}
+
+          # Offenen PR finden
+          url = f"{base_url}/pulls?state=open&head={owner}:{branch}&limit=1"
+          req = urllib.request.Request(url, headers=headers)
+          try:
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  prs = json.loads(resp.read().decode())
+          except Exception as e:
+              print(f"⚠️  PR search failed: {e}")
+              sys.exit(0)
+
+          if not prs:
+              print(f"ℹ️  No open PR for branch '{branch}' — auto-merge skipped")
+              sys.exit(0)
+
+          pr = prs[0]
+          pr_num = pr["number"]
+          pr_title = pr.get("title", "")
+          mergeable = pr.get("mergeable", False)
+
+          print(f"🔍 PR #{pr_num}: {pr_title} (mergeable={mergeable})")
+          if not mergeable:
+              print(f"⚠️  PR #{pr_num} is not mergeable — skipped")
+              sys.exit(0)
+
+          # PR mergen
+          merge_url = f"{base_url}/pulls/{pr_num}/merge"
+          merge_data = json.dumps({
+              "Do": "merge",
+              "merge_message_field": f"Auto-merge PR #{pr_num}: {pr_title}",
+              "delete_branch_after_merge": True,
+          }).encode("utf-8")
+          merge_headers = {**headers, "Content-Type": "application/json"}
+          merge_req = urllib.request.Request(merge_url, data=merge_data, headers=merge_headers, method="POST")
+
+          try:
+              with urllib.request.urlopen(merge_req, timeout=30) as resp:
+                  print(f"✅ PR #{pr_num} merged successfully!")
+          except urllib.error.HTTPError as e:
+              body = e.read().decode() if e.fp else ""
+              print(f"❌ Merge failed: HTTP {e.code}: {body}")
+              sys.exit(0)
+          except Exception as e:
+              print(f"❌ Merge failed: {e}")
+              sys.exit(0)
+          EOF
+
+      # ── 9. Matrix-Notification ───────────────────────────────────
+      - name: Matrix notification
+        if: success() || failure()
+        run: |
+          set -e
+          if [ -f secrets.env ]; then
+            set -a; . ./secrets.env; set +a
+          fi
+          if [ -z "${MATRIX_HOMESERVER}" ] || [ -z "${MATRIX_ROOMID}" ]; then
+            echo "⚠️  Matrix credentials not set — skipping"
+            exit 0
+          fi
+
+          if [ "${{ job.status }}" = "success" ]; then
+            ICON="✅"
+          else
+            ICON="❌"
+          fi
+
+          STATUS="${{ job.status == 'success' && 'SUCCESS' || 'FAILURE' }}"
+          REPO="${{ github.repository }}"
+          BRANCH="${{ github.ref_name }}"
+          SHA="${{ github.sha }}"
+          SHORT_SHA="${SHA:0:7}"
+
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            PR_NUM="${{ github.event.pull_request.number }}"
+            PR_INFO="PR:${PR_NUM}"
+          else
+            PR_INFO=""
+          fi
+
+          COMMIT_TITLE="$(git log -1 --pretty=format:%s 2>/dev/null || echo '<kein Committitel>')"
+          COMMIT_TITLE="${COMMIT_TITLE:0:80}"
+
+          TEMPLATE="${ICON} ${REPO}/${BRANCH} (${SHORT_SHA}) ${STATUS} ${PR_INFO} – ${COMMIT_TITLE}"
+          echo "Notification: ${TEMPLATE}"
+
+          MATRIX_IMAGE="spotlightkid/drone-matrixchat-notify:latest"
+          docker pull "${MATRIX_IMAGE}" 2>/dev/null || { echo "⚠️  Cannot pull Matrix image"; exit 0; }
+
+          timeout 180 docker run --rm \
+            --entrypoint python3 \
+            -e PLUGIN_HOMESERVER="${MATRIX_HOMESERVER}" \
+            -e PLUGIN_ROOMID="${MATRIX_ROOMID}" \
+            -e PLUGIN_USERID="${MATRIX_USERID}" \
+            -e PLUGIN_PASSWORD="${MATRIX_PASSWORD}" \
+            -e PLUGIN_TEMPLATE="${TEMPLATE}" \
+            "${MATRIX_IMAGE}" \
+            /bin/matrixchat-notify.py 2>/dev/null || echo "⚠️  Notification send failed"

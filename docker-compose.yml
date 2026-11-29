@@ -1,0 +1,9 @@
+services:
+  homelab-dev:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: homelab:dev
+    volumes:
+      - ./src:/app/src
+    command: ["tail", "-f", "/dev/null"]

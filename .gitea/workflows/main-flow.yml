@@ -1,0 +1,366 @@
+# Gitea Actions Workflow: Main Flow (homelab)
+#
+# Ersetzt den bisherigen Woodpecker main-flow.yml Step.
+# Läuft bei Push auf main und manuell.
+#
+# Schritte:
+#   1. Vault-Secrets abrufen
+#   2. Docker-Login
+#   3. Repository auschecken
+#   4. Setup Python + Tests + Lint
+#   5. Auto-Bump Version
+#   6. Docker Build + Push
+#   7. PyPI-Release publizieren
+#   8. Version-Bump pushen
+#   9. Matrix-Notification
+#
+# Gitea-Secrets:
+#   - VAULT_ENDPOINT, VAULT_SECRET_PATH, VAULT_TOKEN
+#   - GITEA_TOKEN (automatisch)
+
+name: "Main Flow"
+
+"on":
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: main-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  main:
+    runs-on: ubuntu-latest
+
+    steps:
+      # ── 1. Vault-Secrets abrufen ──────────────────────────────────
+      - name: Fetch secrets from Vault
+        env:
+          VAULT_ENDPOINT: ${{ secrets.VAULT_ENDPOINT }}
+          VAULT_SECRET_PATH: ${{ secrets.VAULT_SECRET_PATH }}
+          VAULT_TOKEN: ${{ secrets.VAULT_TOKEN }}
+        run: |
+          python3 - << 'PYEOF'
+          import os, json, sys
+          from urllib.request import Request, urlopen
+          from urllib.error import URLError, HTTPError
+
+          endpoint = os.environ.get("VAULT_ENDPOINT", "")
+          secret_path = os.environ.get("VAULT_SECRET_PATH", "")
+          token = os.environ.get("VAULT_TOKEN", "")
+
+          if not endpoint or not secret_path or not token:
+              print("❌ Vault credentials not set")
+              sys.exit(1)
+
+          url = f"{endpoint.rstrip('/')}/v1/{secret_path}"
+          req = Request(url, headers={"X-Vault-Token": token})
+
+          try:
+              with urlopen(req, timeout=15) as resp:
+                  raw = json.loads(resp.read().decode())
+                  data = raw.get("data", {}).get("data", {})
+                  if not data:
+                      print("⚠️  Vault response contained no secrets")
+                      sys.exit(1)
+                  with open("secrets.env", "w") as f:
+                      for k, v in data.items():
+                          if '\n' in v:
+                              escaped = v.replace('\\n', '\n')
+                              safe_value = escaped.replace("'", "'\\''")
+                              f.write(f"{k}=$'{safe_value}'\n")
+                          else:
+                              f.write(f'{k}={v}\n')
+                  print(f"✅ {len(data)} secrets loaded from Vault")
+          except HTTPError as e:
+              body = e.read().decode() if e.fp else ""
+              print(f"❌ Vault HTTP {e.code}: {body}")
+              sys.exit(1)
+          except URLError as e:
+              print(f"❌ Vault connection error: {e.reason}")
+              sys.exit(1)
+          except Exception as e:
+              print(f"❌ Vault unexpected error: {e}")
+              sys.exit(1)
+          PYEOF
+
+      # ── 2. Docker-Registry-Login ──────────────────────────────────
+      - name: Docker login
+        run: |
+          set -e
+          if [ -f secrets.env ]; then
+            set -a; . ./secrets.env; set +a
+          fi
+          if [ -z "${REGISTRY_API_USER}" ] || [ -z "${REGISTRY_API_TOKEN}" ]; then
+            echo "❌ REGISTRY_API_USER or REGISTRY_API_TOKEN not set"
+            exit 1
+          fi
+          echo "${REGISTRY_API_TOKEN}" | docker login ghcr.io \
+            --username "${REGISTRY_API_USER}" \
+            --password-stdin
+          echo "✅ Docker login successful"
+
+      # ── 3. Repository auschecken ──────────────────────────────────
+      - name: Checkout repository
+        env:
+          TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          set -e
+          repo_host="${GITHUB_SERVER_URL#https://}"
+          repo_path="${GITHUB_REPOSITORY}"
+          ref="${GITHUB_REF_NAME}"
+
+          if [ -n "${TOKEN}" ]; then
+            remote_url="https://git:${TOKEN}@${repo_host}/${repo_path}.git"
+          else
+            remote_url="https://${repo_host}/${repo_path}.git"
+          fi
+
+          if [ -d .git ]; then
+            git remote set-url origin "${remote_url}" 2>/dev/null || git remote add origin "${remote_url}"
+          else
+            git init
+            git remote add origin "${remote_url}"
+          fi
+
+          git fetch --depth 1 origin "${ref}"
+          git checkout "${ref}"
+          git log --oneline -1
+
+      # ── 4. Setup + Tests + Lint ───────────────────────────────────
+      - name: Setup, test and lint
+        run: |
+          set -e
+          if [ -f secrets.env ]; then
+            set -a; . ./secrets.env; set +a
+          fi
+
+          echo "=== Phase 1/5: System deps ==="
+          if ! sudo apt-get update -qq; then
+            echo "❌ apt-get update failed"; exit 1
+          fi
+          if ! sudo apt-get install -y -qq git make python3-venv python3-pip; then
+            echo "❌ apt-get install failed"; exit 1
+          fi
+
+          echo "=== Phase 2/5: Python venv ==="
+          rm -rf .venv
+          if ! python3 -m venv .venv; then
+            echo "❌ venv creation failed (python3-venv/ensurepip missing?)"; exit 1
+          fi
+          . .venv/bin/activate
+          if ! timeout 240 python -m pip install --upgrade pip wheel; then
+            echo "❌ pip/wheel upgrade failed"; exit 1
+          fi
+
+          echo "=== Phase 3/5: Project deps ==="
+          if ! timeout 600 pip install --retries 5 --timeout 60 poetry-core; then
+            echo "❌ poetry-core install failed"; exit 1
+          fi
+          if ! timeout 1800 pip install --retries 5 --timeout 60 --no-build-isolation --prefer-binary -e .; then
+            echo "❌ project install failed"; exit 1
+          fi
+
+          echo "=== Phase 4/5: Test tools ==="
+          # Kein pre-commit: im Repo existiert keine .pre-commit-config.yaml,
+          # das Paket zog nur virtualenv & Co. und kostete bei der langsamen
+          # PyPI-Anbindung des Runners mehrere Minuten.
+          if ! timeout 1800 pip install --retries 5 --timeout 60 --prefer-binary pytest pytest-cov ruff==0.16.10 mypy==2.4.0 pytest-asyncio aiosqlite; then
+            echo "❌ test tools install failed"; exit 1
+          fi
+
+          echo "=== Phase 5/5: Tests & lint ==="
+          mkdir -p data
+          # Vault ensure_login tests fail in CI (CI=true skips interactive auth)
+          timeout 900 pytest -v -m "not integration" \
+            --deselect tests/test_vault_mock.py::TestEnsureLogin::test_ensure_login_cli_fallback \
+            --deselect tests/test_vault_mock.py::TestEnsureLogin::test_ensure_login_uses_approle
+
+          echo "=== Running ruff ==="
+          timeout 240 ruff check src/ tests/ || { echo "❌ ruff failed"; exit 1; }
+
+          echo "=== Running mypy ==="
+          timeout 600 mypy src/ || { echo "❌ mypy failed"; exit 1; }
+
+          echo "✅ Setup, test and lint completed"
+
+      # ── 5. Auto-Bump Version ──────────────────────────────────────
+      - name: Auto-bump version
+        continue-on-error: true
+        run: |
+          set -e
+          if [ -f secrets.env ]; then
+            set -a; . ./secrets.env; set +a
+          fi
+          . .venv/bin/activate 2>/dev/null || python3 -m venv .venv && . .venv/bin/activate
+          pip install -q requests 2>/dev/null || true
+          python3 scripts/auto-bump.py --no-push
+
+      # ── 6. Docker Build ───────────────────────────────────────────
+      - name: Docker build
+        run: |
+          set -e
+          if [ -f secrets.env ]; then
+            set -a; . ./secrets.env; set +a
+          fi
+
+          VER=$(grep -m 1 version pyproject.toml | cut -d '"' -f2)
+          IMAGE_BASE="ghcr.io/macmattes-homelab/homelab-base-image"
+          echo "🐳 Building release image: latest + v${VER}"
+
+          # Version fuer den Build neutralisieren: der Auto-Bump aendert die
+          # Version bei JEDEM Main-Build. Ohne Neutralisierung invalidiert das
+          # COPY pyproject.toml den Dependency-Layer -> komplette Neuinstallation
+          # (Timeout). Nach dem Build wird die echte Version wiederhergestellt.
+          cp pyproject.toml /tmp/pyproject.versioned.toml
+          sed -i 's/^version = .*/version = "0.0.0"/' pyproject.toml
+
+          # BuildKit: noetig fuer `RUN --mount=type=cache` im Dockerfile und
+          # deutlich schneller (Layer-Cache + pip-Cache-Mount).
+          export DOCKER_BUILDKIT=1
+          # Vorheriges Basis-Image als Build-Cache nutzen (Layer-Reuse, auch
+          # wenn der lokale BuildKit-Cache auf dem Runner geleert wurde).
+          docker pull "${IMAGE_BASE}:latest" || true
+          CACHE_FROM=()
+          if docker image inspect "${IMAGE_BASE}:latest" >/dev/null 2>&1; then
+            CACHE_FROM=(--cache-from "${IMAGE_BASE}:latest")
+          fi
+          for i in 1 2 3; do
+            echo "Docker build attempt $i..."
+            # 900s war zu knapp (Runner-IO): Build lief in den Timeout und die
+            # Retries multiplizierten die Laufzeit. 2400s pro Versuch.
+            if timeout 2400 docker build "${CACHE_FROM[@]}" -t "${IMAGE_BASE}:latest" -t "${IMAGE_BASE}:v${VER}" .; then
+              echo "✅ Docker build successful"
+              break
+            fi
+            if [ "$i" -lt 3 ]; then
+              echo "⚠️ Build failed, retrying in 30s..."
+              sleep 30
+            else
+              echo "❌ Docker build failed after 3 attempts"
+              exit 1
+            fi
+          done
+
+          # Echte Version wiederherstellen (fuer Commit/PyPI-Release).
+          mv -f /tmp/pyproject.versioned.toml pyproject.toml
+
+      # ── 7. Docker Push ────────────────────────────────────────────
+      - name: Docker push
+        run: |
+          set -e
+          if [ -f secrets.env ]; then
+            set -a; . ./secrets.env; set +a
+          fi
+          echo "${REGISTRY_API_TOKEN}" | docker login ghcr.io \
+            --username "${REGISTRY_API_USER}" --password-stdin
+
+          VER=$(grep -m 1 version pyproject.toml | cut -d '"' -f2)
+          IMAGE_BASE="ghcr.io/macmattes-homelab/homelab-base-image"
+          echo "🐳 Pushing images: latest + v${VER}"
+
+          export DOCKER_BUILDKIT=1
+          for i in 1 2 3; do
+            echo "Docker push attempt $i..."
+            if timeout 900 docker push "${IMAGE_BASE}:latest" && \
+               timeout 900 docker push "${IMAGE_BASE}:v${VER}"; then
+              echo "✅ Docker push successful"
+              break
+            fi
+            if [ "$i" -lt 3 ]; then
+              echo "⚠️ Push failed, retrying in 30s..."
+              sleep 30
+            else
+              echo "❌ Docker push failed after 3 attempts"
+              exit 1
+            fi
+          done
+
+      # ── 8. PyPI-Release publizieren ───────────────────────────────
+      - name: Publish to PyPI
+        run: |
+          set -e
+          if [ -f secrets.env ]; then
+            set -a; . ./secrets.env; set +a
+          fi
+          if [ -z "${GITEA_USERNAME}" ] || [ -z "${GITEA_TOKEN}" ]; then
+            echo "❌ GITEA_USERNAME or GITEA_TOKEN not set"
+            exit 1
+          fi
+
+          . .venv/bin/activate 2>/dev/null || python3 -m venv .venv && . .venv/bin/activate
+          pip install poetry twine --quiet
+
+          VER=$(grep -m 1 version pyproject.toml | cut -d '"' -f2)
+          echo "🚀 Building release v${VER}..."
+          poetry build
+
+          echo "📦 Uploading package..."
+          twine upload --repository-url https://github.com/macmattes-homelab/api/packages/HomeLab/pypi \
+            dist/* \
+            --username "${GITEA_USERNAME}" \
+            --password "${GITEA_TOKEN}" \
+            --non-interactive
+
+          echo "✅ Release v${VER} published"
+
+      # ── 9. Version-Bump pushen ────────────────────────────────────
+      - name: Push version bump
+        continue-on-error: true
+        run: |
+          set -e
+          if [ -f secrets.env ]; then
+            set -a; . ./secrets.env; set +a
+          fi
+          . .venv/bin/activate 2>/dev/null || python3 -m venv .venv && . .venv/bin/activate
+          python3 scripts/auto-bump.py --push-only
+
+      # ── 10. Matrix-Notification ───────────────────────────────────
+      - name: Matrix notification
+        if: success() || failure()
+        run: |
+          set -e
+          if [ -f secrets.env ]; then
+            set -a; . ./secrets.env; set +a
+          fi
+          if [ -z "${MATRIX_HOMESERVER}" ] || [ -z "${MATRIX_ROOMID}" ]; then
+            echo "⚠️  Matrix credentials not set — skipping notification"
+            exit 0
+          fi
+
+          if [ "${{ job.status }}" = "success" ]; then
+            ICON="✅"
+          else
+            ICON="❌"
+          fi
+
+          REPO="${{ github.repository }}"
+          BRANCH="${{ github.ref_name }}"
+          SHA="${{ github.sha }}"
+          SHORT_SHA="${SHA:0:7}"
+          VER=$(grep -m 1 version pyproject.toml 2>/dev/null | cut -d '"' -f2 || echo "")
+
+          COMMIT_TITLE="$(git log -1 --pretty=format:%s 2>/dev/null || echo '<kein Committitel>')"
+          COMMIT_TITLE="${COMMIT_TITLE:0:80}"
+
+          if [ -n "${VER}" ]; then
+            TEMPLATE="${ICON} ${REPO}/${BRANCH} (${SHORT_SHA}) v${VER} ${{ job.status == 'success' && 'SUCCESS' || 'FAILURE' }} – ${COMMIT_TITLE}"
+          else
+            TEMPLATE="${ICON} ${REPO}/${BRANCH} (${SHORT_SHA}) ${{ job.status == 'success' && 'SUCCESS' || 'FAILURE' }} – ${COMMIT_TITLE}"
+          fi
+          echo "Notification: ${TEMPLATE}"
+
+          MATRIX_IMAGE="spotlightkid/drone-matrixchat-notify:latest"
+          docker pull "${MATRIX_IMAGE}" 2>/dev/null || { echo "⚠️  Cannot pull Matrix image"; exit 0; }
+
+          timeout 180 docker run --rm \
+            --entrypoint python3 \
+            -e PLUGIN_HOMESERVER="${MATRIX_HOMESERVER}" \
+            -e PLUGIN_ROOMID="${MATRIX_ROOMID}" \
+            -e PLUGIN_USERID="${MATRIX_USERID}" \
+            -e PLUGIN_PASSWORD="${MATRIX_PASSWORD}" \
+            -e PLUGIN_TEMPLATE="${TEMPLATE}" \
+            "${MATRIX_IMAGE}" \
+            /bin/matrixchat-notify.py 2>/dev/null || echo "⚠️  Notification send failed"

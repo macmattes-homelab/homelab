@@ -469,7 +469,10 @@ class TestEnsureLogin(unittest.TestCase):
     def test_ensure_login_uses_approle(self, mock_get_token, mock_login_approle):
         mock_get_token.return_value = None
         mock_login_approle.return_value = "s.approle-token"
-        token = ensure_login()
+        # CI=true lässt ensure_login() früh zurückkehren (siehe Test oben).
+        # Ohne das Leeren hinge der Test an der Umgebung des Runners.
+        with patch.dict(os.environ, {"CI": ""}):
+            token = ensure_login()
         self.assertEqual(token, "s.approle-token")
 
     @patch("homelab.connect.vault.auth.login_cli")
@@ -493,7 +496,8 @@ class TestEnsureLogin(unittest.TestCase):
         mock_get_token.side_effect = [None, None]
         mock_login_approle.return_value = None
         mock_login_cli.return_value = None
-        token = ensure_login()
+        with patch.dict(os.environ, {"CI": ""}):
+            token = ensure_login()
         self.assertIsNone(token)
         mock_login_cli.assert_called_once()
 

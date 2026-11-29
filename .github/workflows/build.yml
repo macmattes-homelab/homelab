@@ -48,6 +48,48 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+
+  # homelab-app-base wird hier gebaut, weil der GITHUB_TOKEN eines Repos keine
+  # Pakete eines anderen Repos ziehen darf (GHCR-Paketrechte) und die Org das
+  # Umstellen der Paket-Sichtbarkeit auf public derzeit nicht zulaesst.
+  # Alternativ: Paket -> Settings -> Manage Actions access -> homelab-app (Read),
+  # dann kann homelab-app/build.yml das Image selbst bauen.
+  app-base:
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checkout homelab-app
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/homelab-app
+          path: _app
+      - name: Read app version
+        id: appver
+        working-directory: _app
+        run: python3 -c "import tomllib;print('value='+tomllib.load(open('pyproject.toml','rb'))['tool']['poetry']['version'])" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: _app
+          push: true
+          build-args: |
+            BASE_IMAGE=ghcr.io/${{ github.repository_owner }}/homelab-base-image:latest
+            VERSION=${{ steps.appver.outputs.value }}
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/homelab-app-base:latest
+            ghcr.io/${{ github.repository_owner }}/homelab-app-base:v${{ steps.appver.outputs.value }}
+          cache-from: type=gha,scope=app-base
+          cache-to: type=gha,mode=max,scope=app-base
+
   package:
     runs-on: ubuntu-latest
     permissions:

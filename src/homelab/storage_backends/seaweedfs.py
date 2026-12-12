@@ -27,11 +27,30 @@ class SeaweedFSObjectStorage(ObjectStorage):
         self.client.ensure_bucket(bucket)
 
     def list_objects(self, prefix: str) -> list[str]:
+        """Listet alle Objekt-Keys unter prefix.
+
+        SeaweedFS liefert bei list_objects_v2 einen unbrauchbaren
+        NextContinuationToken (Praefix + letzter Key), wodurch die
+        Pagination nach 1000 Objekten endet. Deshalb explizit mit
+        StartAfter blaettern - das funktioniert auch mit aelteren
+        SeaweedFS-Versionen.
+        """
         keys: list[str] = []
-        paginator = self.client.client.get_paginator("list_objects_v2")
-        for page in paginator.paginate(Bucket=self.bucket, Prefix=prefix):
-            for obj in page.get("Contents", []):
-                keys.append(obj["Key"])
+        start_after: str | None = None
+        while True:
+            kwargs: dict[str, object] = {
+                "Bucket": self.bucket,
+                "Prefix": prefix,
+                "MaxKeys": 1000,
+            }
+            if start_after:
+                kwargs["StartAfter"] = start_after
+            page = self.client.client.list_objects_v2(**kwargs)
+            contents = page.get("Contents", [])
+            keys.extend(obj["Key"] for obj in contents)
+            if not page.get("IsTruncated") or not contents:
+                break
+            start_after = contents[-1]["Key"]
         return keys
 
     def upload_bytes(

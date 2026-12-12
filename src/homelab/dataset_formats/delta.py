@@ -431,7 +431,7 @@ class DeltaFormat(DatasetFormat):
             cutoff = datetime.now(UTC) - timedelta(hours=retention_hours or 0)
             for p in Path(base).rglob("*.parquet"):
                 # Checkpoint-Dateien im _delta_log nie als Daten-Dateien behandeln
-                if DELTA_LOG_DIR in p.parts:
+                if "_delta_log" in p.parts:
                     continue
                 mtime = datetime.fromtimestamp(p.stat().st_mtime, tz=UTC)
                 if p.name not in active and mtime < cutoff:

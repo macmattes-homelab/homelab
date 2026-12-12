@@ -256,7 +256,7 @@ class DeltaFormat(DatasetFormat):
     # ── Automatische Wartung nach dem Write ─────────────────────────────
     def _maintenance_config(self, override: dict[str, Any] | None) -> dict[str, Any]:
         config: dict[str, Any] = {
-            "mode": get_env("HOMELAB_DATASET_MAINTENANCE_MODE", "manual") or "manual",
+            "mode": get_env("HOMELAB_DATASET_MAINTENANCE_MODE", "auto") or "auto",
             "log_retention_hours": int(get_env("HOMELAB_DATASET_MAINTENANCE_LOG_RETENTION_HOURS", "48") or 48),
             "vacuum_retention_hours": int(get_env("HOMELAB_DATASET_MAINTENANCE_VACUUM_RETENTION_HOURS", "0") or 0),
             "checkpoint_every": int(get_env("HOMELAB_DATASET_MAINTENANCE_CHECKPOINT_EVERY", "10") or 10),
@@ -319,7 +319,7 @@ class DeltaFormat(DatasetFormat):
 
     def _auto_maintain(self, override: dict[str, Any] | None = None) -> None:
         config = self._maintenance_config(override)
-        if str(config.get("mode", "manual")).lower() != "auto":
+        if str(config.get("mode", "auto")).lower() != "auto":
             return
         try:
             if self.dataset.storage_mode != "external-only" or not self.dataset.object_storage:
